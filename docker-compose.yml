@@ -1,0 +1,48 @@
+name: jobhunter
+x-backend: &backend
+  build: ./backend
+  env_file: .env
+  environment: &backend-env
+    DATABASE_URL: postgresql+psycopg://jobhunter:${POSTGRES_PASSWORD:-jobhunter}@db:5432/jobhunter
+    REDIS_URL: redis://redis:6379/0
+  restart: unless-stopped
+  depends_on: &ready
+    db: { condition: service_healthy }
+    redis: { condition: service_healthy }
+    migrate: { condition: service_completed_successfully }
+
+services:
+  db:
+    image: postgres:17-alpine
+    environment: { POSTGRES_USER: jobhunter, POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-jobhunter}", POSTGRES_DB: jobhunter }
+    volumes: [db:/var/lib/postgresql/data]
+    healthcheck: { test: ["CMD-SHELL", "pg_isready -U jobhunter"], interval: 5s, retries: 12 }
+    restart: unless-stopped
+  redis:
+    image: redis:8-alpine
+    command: redis-server --appendonly yes
+    volumes: [redis:/data]
+    healthcheck: { test: ["CMD", "redis-cli", "ping"], interval: 5s, retries: 12 }
+    restart: unless-stopped
+  migrate:
+    <<: *backend
+    command: alembic upgrade head
+    restart: "no"
+    depends_on: { db: { condition: service_healthy } }
+  api:
+    <<: *backend
+    environment: { <<: *backend-env, TRUSTED_PROXY_COUNT: 1 }
+  worker:
+    <<: *backend
+    command: celery -A app.workers.celery_app worker --concurrency 2 --loglevel INFO
+    stop_grace_period: 30s
+  # Exactly one scheduler may run.
+  beat:
+    <<: *backend
+    command: celery -A app.workers.celery_app beat --schedule /tmp/celerybeat-schedule --loglevel INFO
+  web:
+    build: ./frontend
+    ports: ["${WEB_PORT:-8080}:80"]
+    depends_on: [api]
+    restart: unless-stopped
+volumes: { db: {}, redis: {} }
